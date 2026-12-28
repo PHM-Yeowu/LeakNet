@@ -11,11 +11,11 @@ from ml_collections import config_flags
 import numpy as np
 
 from leaknet import evaluation, network
-from leaknet.problems import PIPELINES
+from leaknet.samples import PIPELINES
 
 FLAGS = flags.FLAGS
 
-flags.DEFINE_string("workdir", "results", "Directory of the networks and problems.")
+flags.DEFINE_string("workdir", "results", "Directory of the networks and sets.")
 
 config_flags.DEFINE_config_file(
     "config",
@@ -32,25 +32,24 @@ def main(argv):
     model = network.load_network(path)
 
     def answer(name, with_base):
-        problems = os.path.join(FLAGS.workdir, "problems")
-        data = np.load(os.path.join(problems, f"{config.pipeline}_{name}.npz"))
-        data = dict(data)
+        path = os.path.join(FLAGS.workdir, "sets", f"{config.pipeline}_{name}.npz")
+        data = dict(np.load(path))
         probs = network.predict(model, data, pipeline, with_base)
-        places, scores = [v.double().cpu().numpy() for v in network.locate(probs)]
-        return evaluation.Counts(places, scores, data)
+        locations, scores = [v.double().cpu().numpy() for v in network.locate(probs)]
+        return evaluation.Counts(locations, scores, data)
 
-    # The validation problems set one threshold without and one with a
-    # leak-free record
+    # The validation set gives one threshold without and one with a baseline
+    # signal
     thresholds = {}
     for mode in ("without_base", "with_base"):
         with_base = mode == "with_base"
         thresholds[mode] = answer("validation", with_base).find_threshold()
-        for name in ("in_range", "out_of_range"):
+        for name in ("in_distribution", "out_of_distribution"):
             res = answer(name, with_base).measures(thresholds[mode])
             res["error"] *= pipeline.L
             logging.info(
-                "{} {}: candidate recall {:.3f}, mean error {:.1f} m, "
-                "reported recall {:.3f}, precision {:.3f}".format(
+                "{} {}: top-3 recall {:.3f}, mean error {:.1f} m, "
+                "recall {:.3f}, precision {:.3f}".format(
                     name, mode, *res.values()
                 )
             )

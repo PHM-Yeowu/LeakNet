@@ -9,24 +9,24 @@ from jax import random
 
 import torch
 
-from leaknet import network, problems
+from leaknet import network, samples
 from leaknet.evaluation import LARGE_LEAK, PRECISION
 from leaknet.network import to_torch
-from leaknet.problems import PIPELINES, RANGES, TOL
+from leaknet.samples import PIPELINES, RANGES, TOL
 
 
-def create_problem_fns(config):
-    """Get jitted functions that simulate problems and measure their records."""
+def create_sample_fns(config):
+    """Get jitted functions that simulate samples and measure their signals."""
     pipeline, rg = PIPELINES[config.pipeline], RANGES[config.ranges]
     B = config.training.pool_size
 
     @jax.jit
     def simulate(key):
-        return problems.simulate_problems(key, B, pipeline, B // 2, rg)
+        return samples.simulate_samples(key, B, pipeline, B // 2, rg)
 
     @jax.jit
     def measure(key, g):
-        x, _ = problems.measure(key, g["h"], g["states"], pipeline, rg)
+        x, _ = samples.measure(key, g["h"], g["states"], pipeline, rg)
         return network.create_inputs(
             x, g["V0"], g["V0_base"], g["H0"], g["has_base"]
         )
@@ -34,13 +34,13 @@ def create_problem_fns(config):
     return simulate, measure
 
 
-def problem_batches(config):
-    """Endless batches of new problems, half of each with a leak-free record.
+def sample_batches(config):
+    """Endless batches of new samples, half of each with a baseline signal.
 
-    A pool of problems is simulated on the GPU, measured num_views times with
-    new errors of the sensor and then discarded.
+    A pool of tests is simulated on the GPU, measured num_views times with new
+    errors of the sensor and then discarded.
     """
-    simulate, measure = create_problem_fns(config)
+    simulate, measure = create_sample_fns(config)
     training = config.training
     half = training.pool_size // 2
     rng_key = random.PRNGKey(39000 + config.seed)
@@ -65,10 +65,10 @@ def problem_batches(config):
 
 
 class Evaluator:
-    """Shares of the large leaks found in new problems of another stream."""
+    """Recall of the large leaks on new samples of another random stream."""
 
     def __init__(self, config, num_pools=8):
-        simulate, measure = create_problem_fns(config)
+        simulate, measure = create_sample_fns(config)
         data = []
         for i in range(num_pools):
             g = simulate(random.fold_in(random.PRNGKey(987654321), i))
@@ -91,8 +91,8 @@ class Evaluator:
         log_dict = {}
         for mode, part in (("nobase", has_base == 0), ("base", has_base > 0)):
             part = part & (valid > 0)
-            places, scores = network.locate(probs[part])
-            gap = (places[..., None] - s[part].nan_to_num(9.0)[:, None]).abs()
+            locations, scores = network.locate(probs[part])
+            gap = (locations[..., None] - s[part].nan_to_num(9.0)[:, None]).abs()
             hit = gap <= TOL  # (B, 3 locations, 3 leaks)
             large = lam[part] >= LARGE_LEAK
 
@@ -102,9 +102,9 @@ class Evaluator:
             right = right / torch.arange(1, len(v) + 1, device="cuda")
             last = torch.nonzero(right >= PRECISION)
             threshold = v[last[-1, 0]] if len(last) else torch.inf
-            reported = hit & (scores >= threshold)[..., None]
-            log_dict[mode + "/candidate"] = hit.any(1)[large].float().mean()
-            log_dict[mode + "/reported"] = reported.any(1)[large].float().mean()
+            detected = hit & (scores >= threshold)[..., None]
+            log_dict[mode + "/top3_recall"] = hit.any(1)[large].float().mean()
+            log_dict[mode + "/recall"] = detected.any(1)[large].float().mean()
         return log_dict
 
 
@@ -130,7 +130,7 @@ def create_optimizers(config, model):
             fused=True,
         ),
     ]
-    num_steps = training.num_records / training.batch_size
+    num_steps = training.num_samples / training.batch_size
 
     def schedule(step):
         warmup = min(1.0, (step + 1) / optim.warmup_steps)
@@ -153,10 +153,10 @@ def train(config, path):
     optimizers, schedulers = create_optimizers(config, model)
     evaluator = Evaluator(config)
     model_fn = torch.compile(model)
-    batches = problem_batches(config)
+    batches = sample_batches(config)
     params = list(model.parameters())
 
-    num_steps = math.ceil(config.training.num_records / config.training.batch_size)
+    num_steps = math.ceil(config.training.num_samples / config.training.batch_size)
     start, losses = time.time(), []
     for step in range(1, num_steps + 1):
         f, z, maps_ref, count_ref, valid = next(batches)

@@ -1,11 +1,11 @@
 """Transient flow in a pipeline by the method of characteristics.
 
-Many pipelines are advanced at once. The model has quasi-steady friction,
-Kelvin-Voigt creep of the wall (backward Euler), orifice leaks, a closing
-valve, sections of another diameter and dead-end branches. Heads are in units
-of the Joukowsky head a V0 / g, flows in units of the valve flow and times in
-steps of one reach travel time. Node 0 is the tank, node N the valve, and
-reach i joins the nodes i and i + 1.
+Many pipelines are advanced at once. The model has steady and unsteady
+friction, a viscoelastic wall (Kelvin-Voigt elements, backward Euler), orifice
+leaks, a valve closure, sections of another diameter and dead-end side
+branches. Heads are normalized by the Joukowsky head a V0 / g, flows by the
+valve flow and times by the travel time of one reach. Node 0 is the reservoir,
+node N the valve, and reach i joins the nodes i and i + 1.
 """
 
 import jax.numpy as jnp
@@ -81,25 +81,27 @@ def from_right(x):
 
 
 def simulate(p, num_steps, max_nb=10):
-    """Run the closure of the valve in B pipelines for num_steps steps.
+    """Simulate the valve closure in B pipelines for num_steps steps.
 
     `p` holds the impedance `b` and friction `r` of the reaches (B, N), the
-    static head `h0`, the closure `tc`, `m`, `toe_t`, `toe_d` and the distance
+    reservoir head `h0`, the closure `tc`, `m`, `toe_t`, `toe_d` and the distance
     `sens` of the sensor from the valve (B,), the creep elements `gam_e`,
-    `a_e` (B, E) and the leaks `c` (B, N + 1). Branches have a junction `j0`,
+    `a_e` (B, E) and the leaks `c` (B, N + 1). Side branches have a junction `j0`,
     `nb` reaches (0 for none), an admittance `yb` over that of the pipeline
     and a friction `rb` (B, J).
 
-    Two optional entries belong to problems outside of the training ranges:
-    `ku` (B,), unsteady friction in the form of Vitkovsky et al. (2006), and
-    `alpha` (B,), the exponent of the leak discharge.
+    Optional entries are `ku` (B,), the unsteady friction coefficient in the
+    form of Vitkovsky et al. (2006), and three that belong to samples outside
+    of the training ranges: `alpha` (B,), the exponent of the orifice equation,
+    `air` (B, N + 1), the storage of an air pocket at the steady head, and
+    `atm` (B,), the atmospheric head.
 
     Returns the head change at the sensor (num_steps, B) and the lowest head
     anywhere in the pipeline (B,).
     """
     b, r, h0, c = p["b"], p["r"], p["h0"], p["c"]
     (B, N), dtype = b.shape, b.dtype
-    alpha, ku = p.get("alpha"), p.get("ku")
+    alpha, ku, air = p.get("alpha"), p.get("ku"), p.get("air")
 
     if alpha is None:
         h_ref, q_ref = steady_state(c, r, h0)
@@ -112,7 +114,7 @@ def simulate(p, num_steps, max_nb=10):
     y = 1 / b
     y_l, y_r = jnp.pad(y, ((0, 0), (1, 0))), jnp.pad(y, ((0, 0), (0, 1)))
 
-    # Branches: node 0 is the junction, node nb the closed end
+    # Side branches: node 0 is the junction, node nb the closed end
     nb = p["nb"]
     J, j = nb.shape[1], jnp.arange(max_nb + 1)
     yb, rb = p["yb"] * (nb > 0), p["rb"][..., None]
@@ -129,7 +131,7 @@ def simulate(p, num_steps, max_nb=10):
 
     hb_ref = jnp.where(real, to_branch(h_ref), 0.0)
 
-    # Creep of the wall, implicit part
+    # Viscoelasticity of the wall, implicit part
     gam_e, a_e = p["gam_e"], p["a_e"]
     E = gam_e.shape[1]
     gam = gam_e.sum(1)[:, None]
@@ -143,7 +145,7 @@ def simulate(p, num_steps, max_nb=10):
     opening = valve_opening(k, p["tc"], p["m"], p["toe_t"], p["toe_d"])
     opening = opening * (1 / jnp.sqrt(h0))
 
-    # The sensor reads between two nodes
+    # The sensor lies between two nodes
     x_s = N - p["sens"]
     k_s = jnp.clip(jnp.floor(x_s), 0, N - 1).astype(int)
     w_s = x_s - k_s
@@ -153,7 +155,7 @@ def simulate(p, num_steps, max_nb=10):
         h1_s = jnp.take_along_axis(h, k_s[:, None] + 1, 1)[:, 0]
         return h0_s * (1 - w_s) + h1_s * w_s
 
-    def node_head(S):
+    def node_head(S, Y):
         """Solve Y h + c h^alpha = S for the head of every node."""
         wet = leaky & (S > 0)
         S_wet = jnp.where(wet, S, 1.0)
@@ -188,10 +190,16 @@ def simulate(p, num_steps, max_nb=10):
         cpb = from_left(hb + qb_d - rb * qb_d * jnp.abs(qb_d))
         cmb = from_right(hb - qb_u + rb * qb_u * jnp.abs(qb_u))
 
-        # Heads of the nodes, then of the valve and of the tank
+        # Heads of the nodes, then of the valve and of the reservoir
         S = (cp + add) * y_l + (cm + add) * y_r
         S = S + to_line((cmb[..., 0] + add_b[..., 0]) * yb)
-        h_new = node_head(S)
+        Y_new = Y
+        if air is not None:  # polytropic pocket, backward Euler
+            atm = p["atm"][:, None]
+            ratio = (h_ref + atm) / jnp.maximum(h + atm, 0.05 * atm)
+            store = air * ratio ** (1 + 1 / 1.2)
+            S, Y_new = S + store * h, Y + store
+        h_new = node_head(S, Y_new)
         C = cp[:, N] + add[:, N]
         bv, flowing = b[:, N - 1] * cv, (cv > 0) & (C > 0)
         root = jnp.sqrt(bv * bv + 4 * g1[:, 0] * jnp.where(flowing, C, 1.0))
@@ -210,7 +218,7 @@ def simulate(p, num_steps, max_nb=10):
         qb_u_new = (cpb - v_b - hb_new) * (real & (j > 0))
         qb_d_new = (hb_new - cmb + v_b) * (real & ~end)
 
-        # Creep elements
+        # Elements of the wall
         dh, dhb = (h_new - h_ref)[:, None], (hb_new - hb_ref)[:, None]
         e = (1 - a_e)[..., None] * e + (a_e * gam_e)[..., None] * dh
         eb = (1 - a_e)[..., None, None] * eb

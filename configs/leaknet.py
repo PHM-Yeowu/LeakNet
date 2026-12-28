@@ -8,13 +8,13 @@ def get_config():
     config.name = "leaknet"
 
     # Problem setup
-    config.pipeline = "chamran"  # key of problems.PIPELINES
-    config.ranges = "default"  # of the training problems, key of problems.RANGES
-    config.test_ranges = "default"  # of the validation and in-range problems
+    config.pipeline = "chamran"  # key of samples.PIPELINES
+    config.ranges = "default"  # of the training samples, key of samples.RANGES
+    config.test_ranges = "default"  # of the validation and in-distribution test sets
 
     # Arch
     config.arch = arch = ml_collections.ConfigDict()
-    arch.hidden_dim = 256
+    arch.hidden_dim = 384
     arch.num_layers = 8
 
     # Optim
@@ -27,17 +27,17 @@ def get_config():
 
     # Training
     config.training = training = ml_collections.ConfigDict()
-    training.num_records = 16000000
+    training.num_samples = 16000000
     training.batch_size = 256
-    training.pool_size = 1024  # problems simulated at once
-    training.num_views = 2  # records of every simulated problem
+    training.pool_size = 1024  # tests simulated at once
+    training.num_views = 2  # samples of every simulated test
 
     # Logging
     config.logging = logging = ml_collections.ConfigDict()
     logging.log_every_steps = 200
     logging.eval_every_steps = 1000
 
-    # Integer for the random seeds of the weights and the problems
+    # Integer for the random seeds of the weights and the samples
     config.seed = 1
 
     return config

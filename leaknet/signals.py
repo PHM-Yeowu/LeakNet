@@ -1,4 +1,4 @@
-"""Measured records in the form of the simulated ones."""
+"""Measured signals in the form of the simulated ones."""
 
 from pathlib import Path
 
@@ -7,11 +7,11 @@ import scipy.io
 import xlrd
 from scipy.signal import butter, sosfiltfilt
 
-from leaknet.problems import G, STEPS, T0, T_ALL
+from leaknet.samples import G, STEPS, T0, T_ALL
 
 
-def read_record(path, rate=1000.0):
-    """Time (s) and head (m) of a measured record.
+def read_signal(path, rate=1000.0):
+    """Time (s) and head (m) of a measured signal.
 
     A text file has two columns, or one column of heads sampled at `rate` (Hz).
     """
@@ -32,11 +32,11 @@ def read_record(path, rate=1000.0):
 
 
 def convert(t, h, tau):
-    """Head change on the grid of the problems, first rise and static head.
+    """Head change on the time axis of the samples, first rise and steady head.
 
-    The record is low-passed at 0.4 of the rate of the grid. The closure starts
-    where the line through 10 and 50 % of the first rise meets the level before
-    it, and time is in travel times of the drawing.
+    The signal is low-pass filtered at 0.4 of the rate of this axis. The
+    closure starts where the line through 10 and 50 % of the first rise meets
+    the level before it, and time is in travel times of the drawing.
     """
     fs = 1.0 / np.median(np.diff(t))
     sos = butter(4, 0.4 * STEPS / tau, fs=fs, output="sos")
@@ -44,8 +44,8 @@ def convert(t, h, tau):
     ref = np.median(h[t < t[0] + 0.3])
     t_half = t[np.argmax(y - ref > 0.5 * (y.max() - ref))]
     before = (t >= t_half - 2.3 * tau) & (t <= t_half - 0.3 * tau)
-    h_static = h[before].mean()
-    y = y - h_static
+    h_steady = h[before].mean()
+    y = y - h_steady
     front = np.flatnonzero((t >= t_half) & (t <= t_half + 0.4 * tau))
     top = front[np.argmax(y[front])]
     rise = y[top]
@@ -60,26 +60,26 @@ def convert(t, h, tau):
     times = t_close + (T0 + np.arange(T_ALL) / STEPS) * tau
     x = np.interp(times, t, y)
     x[(times < t[0]) | (times > t[-1])] = 0.0
-    return x, rise, h_static
+    return x, rise, h_steady
 
 
-def load_records(path, pipeline, flow=None, base_path=None, base_flow=None):
-    """Inputs of the network from a record and an optional leak-free record.
+def load_signals(path, pipeline, flow=None, base_path=None, base_flow=None):
+    """Inputs of the network from a signal and an optional baseline signal.
 
-    The flows before the closure are in l/s. A flow that is not given follows
-    from the first rise of the head.
+    The steady-state flow rates are in l/s. A flow rate that is not given
+    follows from the first rise of the head.
     """
 
     def load(path, flow):
-        h, rise, h_static = convert(*read_record(path), pipeline.tau)
+        h, rise, h_steady = convert(*read_signal(path), pipeline.tau)
         V0 = rise * G / pipeline.a
         if flow is not None:
             V0 = 1e-3 * flow / (np.pi * pipeline.D**2 / 4)
-        return h, V0, h_static
+        return h, V0, h_steady
 
     h, V0, H0 = load(path, flow)
     h_base, V0_base = np.zeros(T_ALL), V0
     if base_path is not None:
         h_base, V0_base, _ = load(base_path, base_flow)
-    records = {"h": h, "h_base": h_base, "V0": V0, "V0_base": V0_base, "H0": H0}
-    return {k: np.asarray(v)[None] for k, v in records.items()}
+    signals = {"h": h, "h_base": h_base, "V0": V0, "V0_base": V0_base, "H0": H0}
+    return {k: np.asarray(v)[None] for k, v in signals.items()}

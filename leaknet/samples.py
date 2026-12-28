@@ -1,17 +1,17 @@
 """Simulated tests of one pipeline whose state is not fully known.
 
-The drawing is fixed. The leaks, the unrecorded features (section changes and
-dead-end branches), the wave speed, friction and creep of the wall, the
-closure of the valve and the errors of the sensor are sampled for every test.
-`simulate_problems` samples the states and simulates their heads, `measure`
-turns the heads into the records of a sensor, and `targets` marks the leaks
-and the features in the maps that the network learns.
+The drawing is fixed. The leaks, the unknown pipe features (impedance changes
+and dead-end side branches), the wave speed, the friction, the viscoelasticity
+of the wall, the valve closure and the errors of the sensor are drawn at random
+for every sample. `simulate_samples` draws the states and simulates their
+heads, `measure` turns the heads into the signals of a sensor, and `targets`
+marks the leaks and the features in the maps that the network learns.
 
-Times are in units of the travel time tau = L / a of the drawing and records
-in units of its Joukowsky head, with 100 samples per tau from T0. Positions of
-leaks are fractions of the length from the tank. Features sit at fractions of
-the travel time, in which the grid of the solver is even. The leak-free record
-of the same pipeline is called `base`.
+Times are normalized by the travel time tau = L / a of the drawing and signals
+by its Joukowsky head, with 100 values per tau from T0. Leak locations are
+fractions of the length from the reservoir. Features sit at fractions of the
+travel time, in which the grid of the solver is even. The baseline signal of
+the intact pipeline is called `base`.
 """
 
 from typing import NamedTuple
@@ -23,27 +23,27 @@ from jax import random, vmap
 
 from leaknet.transient import simulate
 
-G = 9.81
-STEPS, T0 = 100, -0.2  # samples per tau, time of the first sample
-T_NET, T_ALL = 960, 1200  # samples read by the network, samples stored
-N = 100  # reaches of the pipeline in the training problems
+G, ATM = 9.81, 10.33  # m/s2, atmospheric head (m)
+STEPS, T0 = 100, -0.2  # values per tau, time of the first value
+T_NET, T_ALL = 960, 1200  # values read by the network, values stored
+N = 100  # reaches of the pipeline in the training samples
 N_TRY = 32  # candidates of a rejection sample
-NUM_LEAKS = (0.1, 0.35, 0.33, 0.22)  # shares of 0, 1, 2, 3 leaks
-LAM_MIN, LAM_MAX = 0.003, 2.0  # relative leak flow
+NUM_LEAKS = (0.1, 0.35, 0.33, 0.22)  # proportions of 0, 1, 2, 3 leaks
+LAM_MIN, LAM_MAX = 0.003, 2.0  # leak flow ratio
 A_MIN, A_MAX = 0.80, 1.25  # wave speed of the drawing over the true one
 
-NUM_BINS = 128  # position bins of the maps
-TOL = 0.02  # a leak within this share of the length counts as found
+NUM_BINS = 128  # bins of the maps
+TOL = 0.02  # tolerance of a location over the length
 FLOW_CLASSES = np.log([0.03, 0.1, 0.3])  # bounds of the four classes
 
 
 class Pipeline(NamedTuple):
     """What the drawing tells."""
 
-    L: float  # length from the tank to the valve (m)
+    L: float  # length from the reservoir to the valve (m)
     D: float  # internal diameter (m)
-    a: float  # nominal wave speed (m/s)
-    H0: float  # static head (m)
+    a: float  # theoretical wave speed (m/s)
+    H0: float  # reservoir head (m)
 
     @property
     def tau(self):
@@ -61,18 +61,21 @@ class Ranges(NamedTuple):
     """Ranges of what the drawing does not tell."""
 
     creep: tuple = (0.02, 2.0)  # creep compliance over the elastic one
-    p_elastic: float = 0.35  # share of pipelines without creep
-    creep_day: float = 0.15  # sd of the log creep between two days
-    p_valve: float = 0.3  # share of pipelines with the sensor at the valve
+    p_elastic: float = 0.35  # proportion of pipelines without creep
+    creep_day: float = 0.15  # sd of the log creep between two tests
+    p_valve: float = 0.3  # proportion with the sensor at the valve
     sensor: tuple = (0.0, 0.03)  # otherwise its distance over the length
-    shift: float = 0.05  # largest error of the time origin
+    shift: float = 0.05  # largest time offset
     wave: tuple = (0.0, 0.04)  # sd of the wave speed along the pipeline
-    num_features: tuple = (0.4, 0.4, 0.2)  # shares of 0, 1, 2 features
-    reflection: tuple = (0.01, 0.2)  # reflection of a section change
-    branch_d: tuple = (0.15, 0.7)  # diameter of a branch over the pipeline's
-    branch_l: tuple = (0.015, 0.105)  # length of a branch over the pipeline's
-    ku: tuple = (0.0, 0.0)  # unsteady friction
-    alpha: tuple = (0.5, 0.5)  # exponent of the leak discharge
+    num_features: tuple = (0.4, 0.4, 0.2)  # proportions of 0, 1, 2 features
+    reflection: tuple = (0.01, 0.2)  # reflection coefficient
+    branch_d: tuple = (0.15, 0.7)  # diameter of a side branch over the pipeline's
+    branch_l: tuple = (0.015, 0.105)  # length of a side branch over the pipeline's
+    p_end: float = 0.25  # proportion of the changed sections at an end
+    ku: tuple = (0.0, 0.05)  # unsteady friction coefficient
+    alpha: tuple = (0.5, 0.5)  # exponent of the orifice equation
+    air: tuple = (0.0, 0.0)  # volume of an air pocket over the pipeline's
+    blockage: tuple = (0.0, 0.0)  # head loss of a partial blockage over a V0 / g
 
 
 RANGES = {
@@ -81,14 +84,15 @@ RANGES = {
     "long_branches": Ranges(branch_d=(0.15, 1.0), branch_l=(0.015, 0.5)),
 }
 
-# One quantity beyond its training range at a time
-OUT_OF_RANGE = {
-    "strong creep": Ranges(creep=(2.0, 4.0), p_elastic=0.0),
+# One quantity outside of its training range at a time, or another type of feature
+OUT_OF_DISTRIBUTION = {
+    "creep compliance": Ranges(creep=(2.0, 4.0), p_elastic=0.0),
     "distant sensor": Ranges(p_valve=0.0, sensor=(0.03, 0.06)),
     "variation of wave speed": Ranges(wave=(0.04, 0.08)),
-    "three features": Ranges(num_features=(0.0, 0.0, 0.0, 1.0)),
-    "unsteady friction": Ranges(ku=(0.01, 0.05)),
-    "exponent of discharge": Ranges(alpha=(0.7, 1.5)),
+    "three pipe features": Ranges(num_features=(0.0, 0.0, 0.0, 1.0)),
+    "orifice exponent": Ranges(alpha=(0.7, 1.5)),
+    "air pocket": Ranges(air=(2e-5, 3e-4)),
+    "partial blockage": Ranges(blockage=(0.02, 0.3)),
 }
 
 
@@ -111,10 +115,12 @@ def first(ok, *xs):
 
 
 def draw_features(key, B, rg):
-    """Unrecorded features: sections of another diameter and dead-end branches.
+    """Unknown pipe features: impedance changes and dead-end side branches.
 
-    `kind` is 0 for a section, 1 for a branch and -1 for none. Features stay
-    0.03 away from the ends of the pipeline and from each other.
+    `kind` is 0 for a section of another diameter, 1 for a side branch and -1
+    for none. Features stay 0.03 away from each other and from the ends of the
+    pipeline, except for sections that begin at the reservoir or end at the
+    valve.
     """
     J = max(len(rg.num_features) - 1, 1)
     keys = random.split(key, 9)
@@ -128,6 +134,9 @@ def draw_features(key, B, rg):
     width = uniform(keys[2], shape, 0.015, 0.305)
     section = kind[..., None] == 0
     a_section = 0.03 + uniform(keys[3], shape, 0.0, 1.0) * (0.94 - width)
+    at_end = random.uniform(random.fold_in(key, 9), (B, J, 1))
+    a_section = jnp.where(at_end < rg.p_end, 1 - width, a_section)
+    a_section = jnp.where(at_end < rg.p_end / 2, 0.0, a_section)
     a = jnp.where(section, a_section, uniform(keys[4], shape, 0.03, 0.97))
     b = jnp.where(section, a + width, a)
     x0, x1 = [], []
@@ -167,7 +176,7 @@ def travel_fraction(s, e):
 
 
 def draw_leaks(key, B, features, e):
-    """Number K, positions s, relative flows lam (B, 3) and travel fractions u.
+    """Number K, locations s, flow ratios lam (B, 3) and travel fractions u.
 
     Leaks stay 0.03 away from each other and from the features. The slots of
     absent leaks hold s = nan and lam = 0.
@@ -194,6 +203,23 @@ def draw_leaks(key, B, features, e):
     return K, s, jnp.where(there, lam, 0.0), jnp.stack(u, 1)
 
 
+def draw_other_feature(key, B, d, rg):
+    """Location u and size of an air pocket or of a partial blockage.
+
+    It stays 0.03 away from the leaks, the features and the ends.
+    """
+    keys, features = random.split(key, 2), d["features"]
+    u = uniform(keys[0], (B, N_TRY), 0.03, 0.97)
+    there = [features["kind"], features["kind"], d["K"][:, None] - 1 - jnp.arange(3)]
+    there = jnp.concatenate(there, 1) >= 0
+    others = jnp.concatenate([features["x0"], features["x1"], d["u"]], 1)
+    far = jnp.abs(u[..., None] - others[:, None]) >= 0.03
+    u, found = first((far | ~there[:, None]).all(-1), u)
+    lo, hi = rg.air if rg.air[1] > 0 else rg.blockage
+    size = log_uniform(keys[1], (B,), lo, hi)
+    return {"u": u, "size": jnp.where(found, size, 0.0)}
+
+
 def draw_slow_phase(key, B):
     """Slow start of half of the closures: duration and drop of the opening."""
     keys = random.split(key, 3)
@@ -204,7 +230,7 @@ def draw_slow_phase(key, B):
 
 
 def draw_states(key, B, pipeline, rg, n=N):
-    """State of B pipelines, and what differs for their leak-free records."""
+    """State of B pipelines, and what differs for their baseline signals."""
     keys = iter(random.split(key, 40))
 
     def normal(shape=(B,)):
@@ -236,7 +262,7 @@ def draw_states(key, B, pipeline, rg, n=N):
     at_valve = random.bernoulli(next(keys), rg.p_valve, (B,))
     d["sensor"] = jnp.where(at_valve, 0.0, uni(*rg.sensor))
 
-    # Wave speed along the pipeline, linear between four places
+    # Wave speed along the pipeline, linear between four locations
     knots = uni(*rg.wave, (B, 1)) * normal((B, 4))
     x = (jnp.arange(n) + 0.5) / n
     x_knots = jnp.asarray(np.linspace(0, 1, 4), jnp.float32)
@@ -248,8 +274,10 @@ def draw_states(key, B, pipeline, rg, n=N):
         next(keys), B, d["features"], d["e"]
     )
     d["ku"], d["alpha"] = uni(*rg.ku), uni(*rg.alpha)
+    if rg.air[1] > 0 or rg.blockage[1] > 0:
+        d["other"] = draw_other_feature(next(keys), B, d, rg)
 
-    # The leak-free record is taken on another day
+    # The baseline signal comes from another test
     dV = random_sign(next(keys), (B,)) * uni(0.02, 0.15)
     dtc = random_sign(next(keys), (B,)) * uni(0.05, 0.30)
     base = {"V0": d["V0"] * (1 + dV), "tc": d["tc"] * (1 + dtc)}
@@ -260,12 +288,12 @@ def draw_states(key, B, pipeline, rg, n=N):
     return d
 
 
-def solver_inputs(d, day, pipeline, with_leaks, rg, n=N):
-    """Inputs of `simulate` for the states d on the day d or d["base"]."""
+def solver_inputs(d, test, pipeline, with_leaks, rg, n=N):
+    """Inputs of `simulate` for the states d in the test d or d["base"]."""
     B = len(d["V0"])
     a = d["kap"] * pipeline.a
-    h0 = d["H0"] * G / (a * day["V0"])
-    r0 = d["f"] * pipeline.L * day["V0"] / (2 * n * pipeline.D * a)
+    h0 = d["H0"] * G / (a * test["V0"])
+    r0 = d["f"] * pipeline.L * test["V0"] / (2 * n * pipeline.D * a)
 
     features = d["features"]
     kind, d_feature = features["kind"], features["d"]
@@ -289,12 +317,12 @@ def solver_inputs(d, day, pipeline, with_leaks, rg, n=N):
         "r": r0[:, None] * (1 + d["e"]) * dia**-5,
         "h0": h0,
         "c": c,
-        "gam_e": day["Ke"] / (te + 1),
+        "gam_e": test["Ke"] / (te + 1),
         "a_e": 1 / (te + 1),
-        "tc": day["tc"] * n,
-        "m": day["m"],
-        "toe_t": day["toe_t"] * n,
-        "toe_d": day["toe_d"],
+        "tc": test["tc"] * n,
+        "m": test["m"],
+        "toe_t": test["toe_t"] * n,
+        "toe_d": test["toe_d"],
         "sens": d["sensor"] * n,
         "j0": jnp.where(kind == 1, j0, 0),
         "nb": nb,
@@ -305,16 +333,26 @@ def solver_inputs(d, day, pipeline, with_leaks, rg, n=N):
         p["ku"] = d["ku"]
     if rg.alpha != (0.5, 0.5):
         p["alpha"] = d["alpha"]
+    if "other" in d:
+        u, size = d["other"]["u"][:, None], d["other"]["size"][:, None]
+        if rg.air[1] > 0:
+            # storage in units of the valve flow, the head a V0 / g and a step
+            tent = jnp.clip(1 - jnp.abs(jnp.arange(n + 1) - u * n), 0.0, 1.0)
+            head = (d["H0"] + ATM)[:, None]
+            p["air"] = tent * size * n * (a**2)[:, None] / (G * 1.2 * head)
+            p["atm"] = ATM * G / (a * test["V0"])
+        else:
+            p["r"] = p["r"] + (i == jnp.floor(u * n)) * size
     return p
 
 
 def targets(d):
-    """Maps over the position bins that the network learns.
+    """Maps over the bins of the pipeline that the network learns.
 
-    `leaks` (B, 4, bins) marks the leaks of each flow class, the last one the
-    large leaks. `near` (B, bins) marks the bins with a leak within TOL.
-    `features` (B, 3, bins) marks rises and drops of the impedance and
-    dead-end branches.
+    `leaks` (B, 4, bins) marks the leaks of each class of the flow ratio, the
+    last one the large leaks. `near` (B, bins) marks the bins with a leak
+    within TOL. `features` (B, 3, bins) marks increases and decreases of the
+    impedance and side branches.
     """
     s, lam, features = d["s"], d["lam"], d["features"]
     bins = jnp.arange(NUM_BINS)
@@ -330,25 +368,27 @@ def targets(d):
     gap = jnp.abs(jnp.nan_to_num(s, nan=9.0)[..., None] - centers)
     near = (gap <= TOL).any(1)
 
+    # a section that begins at the reservoir reflects only at its other end
     a = jnp.floor(features["x0"][..., None] * NUM_BINS) == bins
+    a = a & (features["x0"] > 0)[..., None]
     b = jnp.floor(features["x1"][..., None] * NUM_BINS) == bins
     narrow = (features["d"] < 1)[..., None]
     section = (features["kind"] == 0)[..., None]
-    rise = (section & (narrow & a | ~narrow & b)).any(1)
-    drop = (section & (narrow & b | ~narrow & a)).any(1)
+    increase = (section & (narrow & a | ~narrow & b)).any(1)
+    decrease = (section & (narrow & b | ~narrow & a)).any(1)
     branch = ((features["kind"] == 1)[..., None] & a).any(1)
-    features = jnp.stack([rise, drop, branch], 1)
+    features = jnp.stack([increase, decrease, branch], 1)
     return {"leaks": leaks, "near": near, "features": features}
 
 
-def simulate_problems(
+def simulate_samples(
     key, B, pipeline, num_base, rg, n=N, T=T_NET, dtype=jnp.float32
 ):
-    """Sample and simulate B problems, the first num_base with a leak-free record.
+    """Draw and simulate B samples, the first num_base with a baseline signal.
 
-    The heads `h` (2, B, steps) of the test and of the leak-free record are in
-    units of the true Joukowsky head. A problem is `valid` if its head stays
-    above -8 m, where the water column would separate.
+    The heads `h` (2, B, steps) of the test and of the baseline test are
+    normalized by the true Joukowsky head. A sample is `valid` if its head
+    stays above -8 m, where column separation would occur.
     """
     d = draw_states(key, B, pipeline, rg, n)
     p = solver_inputs(d, d, pipeline, True, rg, n)
@@ -358,7 +398,7 @@ def simulate_problems(
         lambda x: x.astype(dtype) if jnp.issubdtype(x.dtype, jnp.floating) else x,
         p,
     )
-    # cover T samples at the fastest wave speed of both days
+    # cover T values at the fastest wave speed of both tests
     t_end = ((T0 + T / STEPS) / A_MIN + rg.shift + rg.sensor[1]) * 1.04
     max_nb = int(round((rg.branch_l[1] + 0.005) * n))
     h, low = simulate(p, int(np.ceil(t_end * n)) + 2, max_nb)
@@ -396,12 +436,12 @@ def ar1_noise(key, phi, T):
 
 
 def measure(key, h, d, pipeline, rg, n=N, T=T_NET):
-    """Records (B, T, 2) of the test and of the leak-free pipeline.
+    """Test signal and baseline signal (B, T, 2).
 
-    The time origin is the arrival of the closure at the sensor, read with an
-    error of up to `rg.shift`, and the time axis is that of the drawing. Gain,
-    wave speed of the other day, colored noise, mains interference and
-    rounding are sampled anew in every call. Also returns the noise level of
+    The time origin is the arrival of the closure at the sensor with an offset
+    of up to `rg.shift`, and the time axis is that of the drawing. Gain, wave
+    speed of the baseline test, colored noise, power-line noise and
+    quantization are drawn anew in every call. Also returns the noise level of
     the test.
     """
     keys = iter(random.split(key, 20))
@@ -415,11 +455,11 @@ def measure(key, h, d, pipeline, rg, n=N, T=T_NET):
     phi = uni(0.0, 0.9, (B,))
     gain = 1 + 0.02 * random.normal(next(keys), (B, 2), jnp.float32)
     one = jnp.ones((B, 1))
-    other_day = random_sign(next(keys), (B, 1)) * uni(0.0, 0.04)
-    stretch = jnp.concatenate([one, 1 + other_day], 1)
+    other_test = random_sign(next(keys), (B, 1)) * uni(0.0, 0.04)
+    stretch = jnp.concatenate([one, 1 + other_test], 1)
     ratio = jnp.concatenate([one, jnp.exp(uni(np.log(0.5), np.log(3.0)))], 1)
 
-    # Heads at the sampling times
+    # Heads at the times of the signal
     t = T0 + jnp.arange(T) / STEPS
     pos = (t[:, None] * kap[:, None, None] + shift[:, None]) * stretch[:, None]
     pos = jnp.clip(pos * n, 0.0, num_steps)  # (B, T, 2)
@@ -432,7 +472,7 @@ def measure(key, h, d, pipeline, rg, n=N, T=T_NET):
     x = x * gain[:, None]
     x = x + (noise * ratio)[:, None] * ar1_noise(next(keys), phi, T)
 
-    # Mains interference behind the anti-aliasing filter
+    # Power-line noise behind the anti-aliasing filter
     f = random.bernoulli(next(keys), 0.5, (B, 1))
     f = jnp.where(f, 50.0, 60.0) * pipeline.tau
     hum = random.bernoulli(next(keys), 0.5, (B, 1))
@@ -441,7 +481,7 @@ def measure(key, h, d, pipeline, rg, n=N, T=T_NET):
     phase = f[:, None] * t[:, None] + uni(0.0, 1.0, (B, 2))[:, None]
     x = x + amp[:, None] * jnp.sin(2 * np.pi * phase)
 
-    # Rounding of the converter
+    # Quantization of the converter
     jump = jnp.maximum(h[:, 1 : 41 * n // 100, 0].max(1), 1e-3)[:, None]
     lsb = (jump * uni(5e-4, 5e-3))[:, None]
     offset = uni(0.0, 1.0, (B, 2))[:, None] * lsb
@@ -451,5 +491,5 @@ def measure(key, h, d, pipeline, rg, n=N, T=T_NET):
 
 
 def joukowsky_head(V0, pipeline):
-    """Unit of the records (m), from the wave speed of the drawing."""
+    """Joukowsky head (m) for the wave speed of the drawing."""
     return pipeline.a * V0 / G

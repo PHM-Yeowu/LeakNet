@@ -10,17 +10,17 @@ from ml_collections import config_flags
 import matplotlib.pyplot as plt
 import numpy as np
 
-from leaknet import network, records
-from leaknet.problems import NUM_BINS, PIPELINES, STEPS, T0, T_NET
+from leaknet import network, signals
+from leaknet.samples import NUM_BINS, PIPELINES, STEPS, T0, T_NET
 
 FLAGS = flags.FLAGS
 
 flags.DEFINE_string("workdir", "results", "Directory of the networks.")
-flags.DEFINE_string("record", None, "File of the measured record.")
-flags.DEFINE_float("flow", None, "Flow before the closure (l/s).")
-flags.DEFINE_string("base_record", None, "File of a leak-free record.")
-flags.DEFINE_float("base_flow", None, "Flow of the leak-free record (l/s).")
-flags.DEFINE_string("plot", None, "File for a figure of the record and the maps.")
+flags.DEFINE_string("signal", None, "File of the measured signal.")
+flags.DEFINE_float("flow", None, "Steady-state flow rate (l/s).")
+flags.DEFINE_string("base_signal", None, "File of a baseline signal.")
+flags.DEFINE_float("base_flow", None, "Flow rate of the baseline test (l/s).")
+flags.DEFINE_string("plot", None, "File for a figure of the signal and the maps.")
 
 config_flags.DEFINE_config_file(
     "config",
@@ -30,8 +30,8 @@ config_flags.DEFINE_config_file(
 )
 
 
-def plot(data, probs, places, scores, threshold, pipeline):
-    """The record above, the probabilities along the pipeline below."""
+def plot(data, probs, locations, scores, threshold, pipeline):
+    """The signal above, the probabilities along the pipeline below."""
     plt.rcParams["font.family"] = "serif"
     plt.rcParams["font.serif"] = ["Times New Roman", "DejaVu Serif"]
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6.5, 4.6), layout="constrained")
@@ -43,15 +43,15 @@ def plot(data, probs, places, scores, threshold, pipeline):
     x = (np.arange(NUM_BINS) + 0.5) / NUM_BINS * pipeline.L
     y = probs[network.NEAR]
     ax2.plot(x, y, color="black", lw=1.1, label="Leak within 2 % of the length")
-    label = "Dead-end branch"
+    label = "Side branch"
     ax2.plot(x, probs[-1], color="#0072B2", lw=1.1, ls="--", label=label)
-    for place, score in zip(places, scores):
+    for location, score in zip(locations, scores):
         face = "black" if score >= threshold else "white"
         args = dict(marker="o", ms=5, mec="black", mfc=face, clip_on=False)
-        ax2.plot(place, np.interp(place, x, y), **args)
+        ax2.plot(location, np.interp(location, x, y), **args)
     ax2.set_xlim(0, pipeline.L)
     ax2.set_ylim(0, 1)
-    ax2.set_xlabel("Distance from the tank (m)")
+    ax2.set_xlabel("Distance from the reservoir (m)")
     ax2.set_ylabel("Probability")
     ax2.legend(frameon=False)
     fig.savefig(FLAGS.plot, dpi=200)
@@ -64,22 +64,22 @@ def main(argv):
     model = network.load_network(path)
     thresholds = json.load(open(path.replace(".pt", ".json")))
 
-    args = (FLAGS.flow, FLAGS.base_record, FLAGS.base_flow)
-    data = records.load_records(FLAGS.record, pipeline, *args)
-    with_base = FLAGS.base_record is not None
+    args = (FLAGS.flow, FLAGS.base_signal, FLAGS.base_flow)
+    data = signals.load_signals(FLAGS.signal, pipeline, *args)
+    with_base = FLAGS.base_signal is not None
     threshold = thresholds["with_base" if with_base else "without_base"]
     probs = network.predict(model, data, pipeline, with_base)
-    places, scores = [v.double().cpu().numpy()[0] for v in network.locate(probs)]
-    places = places * pipeline.L
+    locations, scores = [v.double().cpu().numpy()[0] for v in network.locate(probs)]
+    locations = locations * pipeline.L
 
-    for place, score in zip(places, scores):
-        text = "reported leak" if score >= threshold else "candidate location"
-        print("{:6.1f} m  score {:.3f}  {}".format(place, score, text))
+    for location, score in zip(locations, scores):
+        text = "detected leak" if score >= threshold else "candidate location"
+        print("{:6.1f} m  score {:.3f}  {}".format(location, score, text))
     if FLAGS.plot is not None:
         probs = probs[0].cpu().numpy()
-        plot(data, probs, places, scores, threshold, pipeline)
+        plot(data, probs, locations, scores, threshold, pipeline)
 
 
 if __name__ == "__main__":
-    flags.mark_flags_as_required(["record"])
+    flags.mark_flags_as_required(["signal"])
     app.run(main)
